@@ -44,7 +44,7 @@
 //! (`setup::machines`), each its own machine, chosen at boot from
 //! `stela.efi`'s startup choices. Setup writes no disk but the USB, except
 //! fresh machine state with `--initialize-nor` and NVRAM with
-//! `nvram next-boot`.
+//! `nvram next-boot` or `nvram bundle-repair`.
 //!
 //! An existing setup is updated in place (`setup::update`): `update stela`
 //! installs a new `stela.efi` and prepares the boot bundles again when it
@@ -358,6 +358,13 @@ fn image_is_remote(ipsw: &Path, choice: InstallImage) -> Result<bool> {
     }
 }
 
+/// The bundle repair record a command writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum BundleRepair {
+    /// Ask the next macOS boot to create the Metal plugin's directories.
+    Pending,
+}
+
 /// What one `stela setup` command does.
 #[derive(Default)]
 enum Action {
@@ -370,6 +377,7 @@ enum Action {
     UpdateOs,
     Uninstall,
     NextBoot(NextBoot),
+    BundleRepair(BundleRepair),
     ResetNvram,
     BackupState(PathBuf),
     RestoreState(PathBuf),
@@ -906,6 +914,9 @@ impl Request {
         }
         match action {
             Action::Repair => doctor::repair(environment, &self),
+            Action::BundleRepair(target) => {
+                state::bundle_repair(environment, &record, &self, target)
+            }
             Action::ResetNvram => state::reset_nvram(environment, &record, &self),
             Action::BackupState(path) => state::backup(environment, &record, &self, &path),
             Action::RestoreState(path) => state::restore(environment, &record, &self, &path),

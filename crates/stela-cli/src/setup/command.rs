@@ -2,7 +2,7 @@
 //! flags, and each action on an existing setup is a subcommand with only
 //! the options it takes, so the parser refuses every other combination.
 //! Each form becomes one [`Request`] for the action it names.
-use super::{Action, NextBoot, Request, builds, ecid::Ecid, wifi};
+use super::{Action, BundleRepair, NextBoot, Request, builds, ecid::Ecid, wifi};
 use clap::{Args, Subcommand, builder::TypedValueParser};
 use std::path::PathBuf;
 use stela_boot_core::options::Uuid;
@@ -574,6 +574,16 @@ enum Nvram {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Set the automatic Metal plugin repair's record in the install's NVRAM.
+    BundleRepair {
+        #[arg(value_enum)]
+        record: BundleRepair,
+        #[command(flatten)]
+        machine: Machine,
+        /// Show what would change, and change nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Write a fresh NVRAM to the install's machine-state partition; its
     /// SEP state is kept.
     Reset {
@@ -597,6 +607,14 @@ impl Nvram {
                 install,
                 dry_run,
                 ..usb.request(Action::NextBoot(choice))
+            },
+            Self::BundleRepair {
+                record,
+                machine,
+                dry_run,
+            } => Request {
+                dry_run,
+                ..machine.request(Action::BundleRepair(record))
             },
             Self::Reset { machine, dry_run } => Request {
                 dry_run,

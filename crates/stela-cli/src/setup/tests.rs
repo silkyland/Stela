@@ -3,7 +3,8 @@ use super::*;
 use host::{Cpu, Disk, Partition, PartitionInfo, Volume};
 use std::collections::BTreeMap;
 use stela_loader::mount_interface::Choices;
-use stela_soc_data::nor::nvram::Variables;
+use stela_soc_data::nor::nvram::{BANK_SIZE, Variables};
+use stela_soc_data::nor::{ANVRAM, SECTOR_SIZE};
 
 const GIB: u64 = 1024 * 1024 * 1024;
 
@@ -1043,6 +1044,28 @@ fn nvram(f: &Fixture) -> Variables {
     nvram_of(f, NOR)
 }
 
+/// Put a valid bundle-repair record in bank 0 and an older valid empty bank
+/// in bank 1, so a targeted write changes only the first sector of bank 1.
+fn write_bundle_repair_record(f: &Fixture, value: Option<&[u8]>) {
+    let mut variables = Variables::parse(&stela_soc_data::nor::nvram::empty_bank()).unwrap();
+    if let Some(value) = value {
+        variables
+            .set(
+                stela_soc_data::nor::nvram::Partition::System,
+                stela_loader::boot_selection::BUNDLE_REPAIR,
+                value,
+            )
+            .unwrap();
+    }
+    let bank = variables.encode().unwrap();
+    let mut bytes = partition_bytes(f, NOR);
+    let start = ANVRAM.0 as usize;
+    bytes[start..start + BANK_SIZE].copy_from_slice(&bank);
+    bytes[start + BANK_SIZE..start + 2 * BANK_SIZE]
+        .copy_from_slice(&stela_soc_data::nor::nvram::empty_bank());
+    fs::write(f.host.image(NOR).unwrap(), bytes).unwrap();
+}
+
 /// Give the USB an unmounted raw partition, as the Mac's internal SSD.
 fn add_stick_ssd(f: &mut Fixture, identifier: &str, guid: &str) {
     add_stela(f);
@@ -1353,6 +1376,7 @@ fn only_status_and_boot_log_leave_disks_unwritten() {
         Action::UpdateStela,
         Action::UpdateOs,
         Action::Uninstall,
+        Action::BundleRepair(BundleRepair::Pending),
         Action::ResetNvram,
         Action::BackupState(PathBuf::new()),
         Action::RestoreState(PathBuf::new()),
@@ -4051,6 +4075,86 @@ fn repair_recovers_interrupted_bundle_rename() {
     assert!(!partial.exists() && !previous.exists());
     assert_eq!(snapshot(&f.esp), before);
     rerun(&f, |c| c.action = Action::Status).unwrap();
+}
+
+#[test]
+fn nvram_bundle_repair_pending_is_dry_run_safe_and_writes_sector_subset() {
+    let mut f = fixture(64 * GIB, false);
+    add_installed_disk(&mut f, &[], &[]);
+    setup(&environment(&f.host), installed_command(&f)).unwrap();
+    provision_sep(&f, NOR);
+    write_bundle_repair_record(
+        &f,
+        Some(stela_loader::boot_selection::BUNDLE_REPAIR_ATTEMPTED),
+    );
+    let before = partition_bytes(&f, NOR);
+    let sector = ANVRAM.0 as usize + BANK_SIZE;
+
+    let report = rerun(&f, |c| {
+        c.action = Action::BundleRepair(BundleRepair::Pending);
+        c.dry_run = true;
+    })
+    .unwrap();
+    assert!(report.contains("current record attempted"), "{report}");
+    assert!(report.contains("target record  pending"), "{report}");
+    assert!(
+        report.contains("current bank   0 (generation 2)"),
+        "{report}"
+    );
+    assert!(
+        report.contains("target bank    1 (generation 3)"),
+        "{report}"
+    );
+    assert!(
+        report.contains(&format!("sectors        {sector:#x}")),
+        "{report}"
+    );
+    assert!(report.contains("firmware regions kept"), "{report}");
+    assert!(report.contains("SEP state      kept"), "{report}");
+    assert!(report.contains("Dry run: nothing was changed."), "{report}");
+    assert_eq!(partition_bytes(&f, NOR), before);
+
+    let report = rerun(&f, |c| {
+        c.action = Action::BundleRepair(BundleRepair::Pending)
+    })
+    .unwrap();
+    assert!(report.contains("Done."), "{report}");
+    assert_eq!(
+        stela_boot_core::bundle_repair::Record::read(&nvram(&f)),
+        stela_boot_core::bundle_repair::Record::Pending
+    );
+    let after = partition_bytes(&f, NOR);
+    assert_eq!(&after[..ANVRAM.0 as usize], &before[..ANVRAM.0 as usize]);
+    assert_ne!(
+        after[sector..sector + SECTOR_SIZE],
+        before[sector..sector + SECTOR_SIZE]
+    );
+    assert_eq!(
+        &after[sector + SECTOR_SIZE..],
+        &before[sector + SECTOR_SIZE..]
+    );
+}
+
+#[test]
+fn nvram_bundle_repair_refuses_a_malformed_bank_without_writing() {
+    let mut f = fixture(64 * GIB, false);
+    add_installed_disk(&mut f, &[], &[]);
+    setup(&environment(&f.host), installed_command(&f)).unwrap();
+    let mut bytes = partition_bytes(&f, NOR);
+    bytes[ANVRAM.0 as usize] = 0;
+    fs::write(f.host.image(NOR).unwrap(), &bytes).unwrap();
+
+    let error = rerun(&f, |c| {
+        c.action = Action::BundleRepair(BundleRepair::Pending);
+        c.dry_run = true;
+    })
+    .unwrap_err();
+    let error = format!("{error:#}");
+    assert!(
+        error.contains("current NVRAM bank cannot be read"),
+        "{error}"
+    );
+    assert_eq!(partition_bytes(&f, NOR), bytes);
 }
 
 #[test]

@@ -99,11 +99,19 @@ pub const FAILURE_REASONS: [&[u8]; 2] = [b"iboot-failure-reason", b"iboot-failur
 /// (`stela_boot_core::bundle_repair`), in `system`: [`BUNDLE_REPAIR_PENDING`]
 /// asks the next macOS boot to be the repair's single-user maintenance boot,
 /// which sets it to [`BUNDLE_REPAIR_ATTEMPTED`] before it boots, so a failed
-/// or interrupted repair is never retried by itself. The engine removes it
-/// once a boot finds the plugin installed.
+/// or interrupted repair is never retried by itself. The narrow exception is
+/// a shell proved dead before step 1 was sent: the engine may requeue that
+/// empty attempt at the stop, counting it in [`BUNDLE_REPAIR_RETRIES`] and
+/// stopping after [`BUNDLE_REPAIR_SHELL_RETRIES_MAX`]. The engine removes
+/// both once a boot finds the plugin installed.
 pub const BUNDLE_REPAIR: &[u8] = b"stela-bundle-repair";
 pub const BUNDLE_REPAIR_PENDING: &[u8] = b"pending";
 pub const BUNDLE_REPAIR_ATTEMPTED: &[u8] = b"attempted";
+/// Decimal count of automatic requeues after pre-command shell deaths.
+pub const BUNDLE_REPAIR_RETRIES: &[u8] = b"stela-bundle-repair-retries";
+/// Two requeues after the first empty attempt: three maintenance boots in
+/// all, then the record stays `attempted` and the next normal boot stops.
+pub const BUNDLE_REPAIR_SHELL_RETRIES_MAX: u32 = 2;
 const TRUE: &[u8] = b"true";
 const FALSE: &[u8] = b"false";
 /// `8-4-4-4-12` hexadecimal digits.
@@ -557,10 +565,11 @@ pub fn record_upgrade_failure(variables: &mut Variables, step: &str) -> Result<(
     Ok(())
 }
 
-/// Remove the variables `selection` consumes from whichever partition holds
-/// them and set those it assigns; returns whether anything changed, when
-/// the bank must be saved.
-pub fn consume(variables: &mut Variables, selection: &Selection) -> Result<bool> {
+fn consume_filtered(
+    variables: &mut Variables,
+    selection: &Selection,
+    bundle_repair: bool,
+) -> Result<bool> {
     let mut changed = false;
     for name in &selection.consumed {
         for partition in [Partition::System, Partition::Common] {
@@ -568,10 +577,41 @@ pub fn consume(variables: &mut Variables, selection: &Selection) -> Result<bool>
         }
     }
     for (name, value) in &selection.assigned {
+        if !bundle_repair && *name == BUNDLE_REPAIR {
+            continue;
+        }
         variables.set(Partition::System, name, value)?;
         changed = true;
     }
     Ok(changed)
+}
+
+/// Remove the variables `selection` consumes from whichever partition holds
+/// them and set those it assigns; returns whether anything changed, when
+/// the bank must be saved.
+pub fn consume(variables: &mut Variables, selection: &Selection) -> Result<bool> {
+    consume_filtered(variables, selection, true)
+}
+
+/// [`consume`] without the repair's attempt record: the boot media check can
+/// still send a macOS boot to recoveryOS, which must leave the request
+/// pending. Record the attempt with [`consume_bundle_repair`] once the final
+/// macOS boot is known.
+pub fn consume_one_shots(variables: &mut Variables, selection: &Selection) -> Result<bool> {
+    consume_filtered(variables, selection, false)
+}
+
+/// Record a pending repair request as attempted for `selection`'s macOS
+/// repair boot. Returns whether anything changed, when the bank must be
+/// saved.
+pub fn consume_bundle_repair(variables: &mut Variables, selection: &Selection) -> Result<bool> {
+    if !selection.bundle_repair
+        || lookup(variables, BUNDLE_REPAIR).map(strip) != Some(BUNDLE_REPAIR_PENDING)
+    {
+        return Ok(false);
+    }
+    variables.set(Partition::System, BUNDLE_REPAIR, BUNDLE_REPAIR_ATTEMPTED)?;
+    Ok(true)
 }
 
 /// Name `volume` as the next boot's volume: `alt-boot-volume` for one boot,

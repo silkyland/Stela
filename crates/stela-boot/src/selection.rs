@@ -399,7 +399,7 @@ fn select_or_unprepared(
     part: Part,
     consume: bool,
     (preboot, preboot_part): &(Target, Part),
-) -> Result<Selection, Refusal> {
+) -> Result<(Selection, Option<Nvram>), Refusal> {
     let error = match select(target, part, consume) {
         Ok(selection) => return Ok(selection),
         Err(error) => error,
@@ -411,9 +411,17 @@ fn select_or_unprepared(
     }
 }
 
-/// The boot NVRAM chooses, with its one-shot variables consumed and saved
-/// when `consume` holds.
-fn select(target: &Target, part: Part, consume: bool) -> Result<Selection> {
+/// The NOR as boot selection opened it, kept until the final boot route is
+/// known so the repair attempt needs no second read of the flash.
+struct Nvram {
+    nor: Partition,
+    image: Image,
+    variables: Variables,
+}
+
+/// The NOR's current variables, or none for a blank partition the engine
+/// initializes.
+fn read_nvram(target: &Target, part: Part) -> Result<Option<Nvram>> {
     let mut nor = find(target).within(|| refuse!("NOR partition"))?;
     nor.confine(part).within(|| refuse!("NOR partition"))?;
     if nor.io.media().is_read_only()
@@ -426,24 +434,49 @@ fn select(target: &Target, part: Part, consume: bool) -> Result<Selection> {
     }
     let mut bytes = vec![0u8; CAPACITY];
     nor.read_blocks(0, &mut bytes)?;
-    let select = |variables: &Variables| Ok(boot_selection::select(variables)?);
     if bytes.iter().all(|&b| b == 0) {
-        return select(&Variables::parse(&empty_bank())?);
+        return Ok(None);
     }
-    let mut image = Image::from_bytes(bytes)?;
+    let image = Image::from_bytes(bytes)?;
     let (_, proxy) = image.boot_bank()?;
-    let mut variables = Variables::parse(&proxy)?;
-    let selection = select(&variables)?;
-    if consume && boot_selection::consume(&mut variables, &selection)? {
-        let bank = variables.encode()?;
-        let (written, sectors) = image.save_bank(&bank)?;
-        for offset in sectors {
-            let sector = image.bytes()[offset..offset + SECTOR_SIZE].to_vec();
-            nor.write_sector(offset, &sector)?;
-        }
-        nor.io
-            .flush_blocks()
-            .map_err(|_| refuse!("cannot flush the NOR partition"))?;
+    let variables = Variables::parse(&proxy)?;
+    Ok(Some(Nvram {
+        nor,
+        image,
+        variables,
+    }))
+}
+
+/// Save `nvram`'s variables through its image to the NOR, returning the bank
+/// written.
+fn store_variables(nvram: &mut Nvram) -> Result<u32> {
+    let bank = nvram.variables.encode()?;
+    let (written, sectors) = nvram.image.save_bank(&bank)?;
+    for offset in sectors {
+        let sector = nvram.image.bytes()[offset..offset + SECTOR_SIZE].to_vec();
+        nvram.nor.write_sector(offset, &sector)?;
+    }
+    nvram
+        .nor
+        .io
+        .flush_blocks()
+        .map_err(|_| refuse!("cannot flush the NOR partition"))?;
+    Ok(written)
+}
+
+/// The boot NVRAM chooses, with its one-shot variables consumed and saved
+/// when `consume` holds. The bundle repair's attempt record is deferred:
+/// the boot media check can still send this boot to recoveryOS.
+fn select(target: &Target, part: Part, consume: bool) -> Result<(Selection, Option<Nvram>)> {
+    let Some(mut nvram) = read_nvram(target, part)? else {
+        return Ok((
+            boot_selection::select(&Variables::parse(&empty_bank())?)?,
+            None,
+        ));
+    };
+    let selection = boot_selection::select(&nvram.variables)?;
+    if consume && boot_selection::consume_one_shots(&mut nvram.variables, &selection)? {
+        let written = store_variables(&mut nvram)?;
         output::arguments(format_args!(
             "NVRAM consumed {} into bank {written}\n",
             selection
@@ -454,7 +487,20 @@ fn select(target: &Target, part: Part, consume: bool) -> Result<Selection> {
                 .join(",")
         ));
     }
-    Ok(selection)
+    Ok((selection, Some(nvram)))
+}
+
+/// Record the repair attempt once the final macOS boot is known, just before
+/// it starts. Until then a diversion to recoveryOS or a refused route leaves
+/// the request pending.
+fn record_bundle_repair(nvram: &mut Nvram, selection: &Selection) -> Result<()> {
+    if boot_selection::consume_bundle_repair(&mut nvram.variables, selection)? {
+        let written = store_variables(nvram)?;
+        output::arguments(format_args!(
+            "NVRAM recorded stela-bundle-repair=attempted into bank {written}\n"
+        ));
+    }
+    Ok(())
 }
 
 /// Whether the Preboot disk holds an installed system to boot: a container
@@ -637,6 +683,7 @@ fn route_checked(options: Vec<u8>, consume: bool) -> Result<(Vec<u8>, bool), Ref
     };
     let parse = |text: &str| text.parse::<Target>().map_err(Refusal::Other);
     let mut retargeted = None;
+    let mut nvram = None;
     let selection = match option(text, boot_selection::PREBOOT_OPTION) {
         Some(preboot) => {
             let nor = option(text, "--nor");
@@ -668,7 +715,10 @@ fn route_checked(options: Vec<u8>, consume: bool) -> Result<(Vec<u8>, bool), Ref
                         Part::Whole
                     };
                     let preboot = (parse(preboot)?, preboot_part);
-                    select_or_unprepared(&parse(nor)?, part, consume, &preboot)?
+                    let (selection, opened) =
+                        select_or_unprepared(&parse(nor)?, part, consume, &preboot)?;
+                    nvram = opened;
+                    selection
                 }
                 None => boot_selection::select(&Variables::parse(&empty_bank()).map_err(refuse)?)
                     .map_err(|error| refuse(error.into()))?,
@@ -744,6 +794,9 @@ fn route_checked(options: Vec<u8>, consume: bool) -> Result<(Vec<u8>, bool), Ref
         output::arguments(format_args!("NVRAM boot refusal: {error:#}\n"));
         Refusal::Other("stela.cfg cannot boot what NVRAM chose")
     })?;
+    if consume && let (Some(selection), Some(nvram)) = (selection.as_ref(), nvram.as_mut()) {
+        record_bundle_repair(nvram, selection).map_err(refuse)?;
+    }
     // Only an installed-system boot has a choice to report, and only the
     // boot that uses it: a `peek` before the menu would repeat the line.
     if consume && selection.is_some() {

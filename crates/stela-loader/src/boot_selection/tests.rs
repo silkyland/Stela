@@ -403,6 +403,37 @@ fn a_pending_bundle_repair_boots_macos_once_for_it_and_never_again_by_itself() {
 }
 
 #[test]
+fn a_pending_bundle_repair_is_attempted_only_once_the_macos_boot_is_final() {
+    let alt = volume(VolumeType::Apfs);
+    let mut vars = variables(&[
+        (Partition::System, ALT_BOOT_VOLUME, &alt),
+        (Partition::System, BUNDLE_REPAIR, BUNDLE_REPAIR_PENDING),
+        (Partition::System, BUNDLE_REPAIR_RETRIES, b"1"),
+    ]);
+    let selection = select(&vars).unwrap();
+    assert!(selection.bundle_repair);
+    // The UEFI boot consumes ordinary one-shots before it validates the boot
+    // media, but must leave the repair request pending until that check ends.
+    assert!(consume_one_shots(&mut vars, &selection).unwrap());
+    assert_eq!(lookup(&vars, ALT_BOOT_VOLUME), None);
+    assert_eq!(lookup(&vars, BUNDLE_REPAIR), Some(BUNDLE_REPAIR_PENDING));
+    // The shell-death retry count belongs to the repair engine, not to
+    // one-shot boot consumption.
+    assert_eq!(lookup(&vars, BUNDLE_REPAIR_RETRIES), Some(&b"1"[..]));
+    // Missing boot media turns the boot into recoveryOS: no repair attempt.
+    let mut missing = selection.clone();
+    missing.missing_boot_media();
+    assert!(!missing.bundle_repair);
+    assert!(!consume_bundle_repair(&mut vars, &missing).unwrap());
+    assert_eq!(lookup(&vars, BUNDLE_REPAIR), Some(BUNDLE_REPAIR_PENDING));
+    // A final macOS repair boot records the attempt exactly once.
+    assert!(consume_bundle_repair(&mut vars, &selection).unwrap());
+    assert_eq!(lookup(&vars, BUNDLE_REPAIR), Some(BUNDLE_REPAIR_ATTEMPTED));
+    assert_eq!(lookup(&vars, BUNDLE_REPAIR_RETRIES), Some(&b"1"[..]));
+    assert!(!consume_bundle_repair(&mut vars, &selection).unwrap());
+}
+
+#[test]
 fn a_bundle_repair_waits_for_a_macos_boot_and_stela_cfg_cannot_ask_for_one() {
     let vars = variables(&[
         (Partition::System, BUNDLE_REPAIR, BUNDLE_REPAIR_PENDING),

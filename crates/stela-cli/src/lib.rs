@@ -245,6 +245,7 @@ mod tests {
             &["update", "stela", "--fetch"],
             &["uninstall"],
             &["nvram", "next-boot", "recovery", "--install", "macOS"],
+            &["nvram", "bundle-repair", "pending", "--install", "macOS"],
             &["nvram", "reset", "--nor", "sdc3"],
             &["state", "backup", "state.bin"],
             &["state", "restore", "state.bin", "--nor", "sdc3"],

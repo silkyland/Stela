@@ -3,6 +3,10 @@
 //! `stela_soc::machine::sep_state`, which the SEP model owns;
 //! setup only copies the area whole and never reads its keys).
 //!
+//! - `nvram bundle-repair pending` writes the Metal plugin repair's one
+//!   record as a newer NVRAM bank, changing only the sectors of that bank
+//!   whose bytes change; the rest of the NOR image and the SEP's area are
+//!   kept.
 //! - `nvram reset` writes a fresh NOR image, as clearing a Mac's NVRAM
 //!   does; the SEP's area is kept.
 //! - `state backup FILE` copies the NOR image and the SEP's area to a new
@@ -23,7 +27,7 @@
 //! is named by that partition, and every command addresses the tail
 //! (`installed::state_area`).
 use super::{
-    Environment, Record, Request, check_installed_efi,
+    BundleRepair, Environment, Record, Request, check_installed_efi,
     ecid::Ecid,
     host::{Disk, Host, bytes_text},
     installed, machines,
@@ -37,10 +41,13 @@ use std::{
     io::{BufRead, Read, Write},
     path::Path,
 };
+use stela_boot_core::bundle_repair::Record as RepairRecord;
 use stela_loader::boot_selection;
 use {
-    stela_runtime::pc::boot_log, stela_soc::machine::sep_state, stela_soc_data::nor::CAPACITY,
-    stela_soc_data::nor::Image, stela_soc_data::nor::nvram::Variables,
+    stela_runtime::pc::boot_log,
+    stela_soc::machine::sep_state,
+    stela_soc_data::nor::nvram::{Partition, Variables},
+    stela_soc_data::nor::{CAPACITY, Image, SECTOR_SIZE, nvram},
 };
 
 const MAGIC: &str = "STELA MACHINE STATE 1";
@@ -136,6 +143,166 @@ fn partition_line(install: &machines::Install, area: &installed::StateArea) -> S
         install.disk.nor_guid,
         install.disk.nor_serial
     )
+}
+
+#[derive(Debug)]
+struct PendingPlan {
+    image: Image,
+    current_record: RepairRecord,
+    current_bank: u32,
+    current_generation: u32,
+    target_bank: Option<u32>,
+    target_generation: Option<u32>,
+    sectors: Vec<usize>,
+}
+
+fn record_name(record: RepairRecord) -> &'static str {
+    match record {
+        RepairRecord::None => "none",
+        RepairRecord::Pending => "pending",
+        RepairRecord::Attempted => "attempted",
+        RepairRecord::Other => "other",
+    }
+}
+
+/// Plan `stela-bundle-repair=pending` in the newest valid bank. A pending
+/// record is a no-op: it must not burn a bank generation.
+fn plan_bundle_repair_pending(bytes: Vec<u8>) -> Result<PendingPlan> {
+    let mut image = Image::from_bytes(bytes)
+        .map_err(|error| anyhow!("the NOR image cannot be read: {error}"))?;
+    let current_bank = image
+        .current_bank()
+        .map_err(|error| anyhow!("the current NVRAM bank cannot be read: {error}"))?;
+    let current_generation = nvram::generation(
+        image
+            .bank(current_bank)
+            .map_err(|error| anyhow!("the current NVRAM bank cannot be read: {error}"))?,
+    );
+    let mut variables = Variables::parse(
+        image
+            .bank(current_bank)
+            .map_err(|error| anyhow!("the current NVRAM bank cannot be read: {error}"))?,
+    )
+    .map_err(|error| anyhow!("the current NVRAM variables cannot be read: {error}"))?;
+    let current_record = RepairRecord::read(&variables);
+    if current_record == RepairRecord::Pending {
+        return Ok(PendingPlan {
+            image,
+            current_record,
+            current_bank,
+            current_generation,
+            target_bank: None,
+            target_generation: None,
+            sectors: Vec::new(),
+        });
+    }
+    variables
+        .set(
+            Partition::System,
+            boot_selection::BUNDLE_REPAIR,
+            boot_selection::BUNDLE_REPAIR_PENDING,
+        )
+        .map_err(|error| anyhow!("the bundle repair record cannot be written: {error}"))?;
+    let bank = variables
+        .encode()
+        .map_err(|error| anyhow!("the NVRAM variables cannot be encoded: {error}"))?;
+    let target_generation = nvram::generation(&bank);
+    let (target_bank, sectors) = image
+        .save_bank(&bank)
+        .map_err(|error| anyhow!("the NVRAM bank cannot be prepared: {error}"))?;
+    Ok(PendingPlan {
+        image,
+        current_record,
+        current_bank,
+        current_generation,
+        target_bank: Some(target_bank),
+        target_generation: Some(target_generation),
+        sectors,
+    })
+}
+
+/// `nvram bundle-repair`: write the repair record as a newer NVRAM bank,
+/// changing only the sectors `save_bank` reports within anvram.
+pub(super) fn bundle_repair(
+    environment: &Environment<'_>,
+    record: &Record,
+    command: &Request,
+    target: BundleRepair,
+) -> Result<String> {
+    match target {
+        BundleRepair::Pending => bundle_repair_pending(environment, record, command),
+    }
+}
+
+fn bundle_repair_pending(
+    environment: &Environment<'_>,
+    record: &Record,
+    command: &Request,
+) -> Result<String> {
+    check_installed_efi(environment, record)?;
+    let (install, area) = target(environment, record, command)?;
+    let host = environment.host;
+    let current = area.read(host, 0, CAPACITY)?;
+    let plan = plan_bundle_repair_pending(current)
+        .with_context(|| format!("cannot use the NVRAM of {}", area.describe()))?;
+    let mut text = format!(
+        "Set the bundle repair record of install \"{}\":\n",
+        install.name
+    );
+    text.push_str(&partition_line(install, &area));
+    writeln!(
+        text,
+        "  current record {}",
+        record_name(plan.current_record)
+    )?;
+    writeln!(text, "  target record  pending")?;
+    writeln!(
+        text,
+        "  current bank   {} (generation {})",
+        plan.current_bank, plan.current_generation
+    )?;
+    if let (Some(target_bank), Some(target_generation)) = (plan.target_bank, plan.target_generation)
+    {
+        writeln!(
+            text,
+            "  target bank    {target_bank} (generation {target_generation})"
+        )?;
+        let sectors = plan
+            .sectors
+            .iter()
+            .map(|offset| format!("{offset:#x}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        writeln!(
+            text,
+            "  sectors        {sectors} ({SECTOR_SIZE} bytes each)"
+        )?;
+    } else {
+        writeln!(text, "  nothing to change")?;
+    }
+    writeln!(text, "  firmware regions kept")?;
+    writeln!(text, "  SEP state      kept")?;
+    if command.dry_run {
+        text.push_str("Dry run: nothing was changed.\n");
+        return Ok(text);
+    }
+    for &offset in &plan.sectors {
+        area.write(
+            host,
+            offset as u64,
+            &plan.image.bytes()[offset..offset + SECTOR_SIZE],
+        )?;
+    }
+    for &offset in &plan.sectors {
+        let stored = area.read(host, offset as u64, SECTOR_SIZE)?;
+        ensure!(
+            stored.as_slice() == &plan.image.bytes()[offset..offset + SECTOR_SIZE],
+            "{} did not read back as written at byte {offset:#x}",
+            area.describe()
+        );
+    }
+    text.push_str("Done.\n");
+    Ok(text)
 }
 
 /// `nvram reset`.
@@ -472,4 +639,90 @@ pub(super) fn restore(
     );
     text.push_str("Done.\n");
     Ok(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use stela_soc_data::nor::{ANVRAM, nvram::BANK_SIZE};
+
+    fn image_with_record(value: Option<&[u8]>) -> Image {
+        let mut variables = Variables::parse(&nvram::empty_bank()).unwrap();
+        if let Some(value) = value {
+            variables
+                .set(Partition::System, boot_selection::BUNDLE_REPAIR, value)
+                .unwrap();
+        }
+        let bank = variables.encode().unwrap();
+        Image::fresh().with_proxy(0, &bank).unwrap()
+    }
+
+    #[test]
+    fn bundle_repair_pending_plans_every_record_without_rewriting_pending() {
+        for (value, record) in [
+            (None, RepairRecord::None),
+            (
+                Some(boot_selection::BUNDLE_REPAIR_ATTEMPTED),
+                RepairRecord::Attempted,
+            ),
+            (
+                Some(boot_selection::BUNDLE_REPAIR_PENDING),
+                RepairRecord::Pending,
+            ),
+            (Some(&b"other"[..]), RepairRecord::Other),
+        ] {
+            let image = image_with_record(value);
+            let before = image.bytes().to_vec();
+            let plan = plan_bundle_repair_pending(before.clone()).unwrap();
+            assert_eq!(plan.current_record, record);
+            assert_eq!(plan.current_bank, 0);
+            assert_eq!(plan.current_generation, 2);
+            if record == RepairRecord::Pending {
+                assert_eq!(plan.target_bank, None);
+                assert!(plan.sectors.is_empty());
+                assert_eq!(plan.image.bytes(), before.as_slice());
+                continue;
+            }
+            let target = plan.target_bank.unwrap();
+            assert_eq!(target, 1);
+            assert_eq!(plan.target_generation, Some(3));
+            assert!(!plan.sectors.is_empty());
+            let variables = Variables::parse(plan.image.bank(target).unwrap()).unwrap();
+            assert_eq!(RepairRecord::read(&variables), RepairRecord::Pending);
+        }
+    }
+
+    #[test]
+    fn bundle_repair_pending_refuses_a_malformed_bank() {
+        let mut bytes = Image::fresh().bytes().to_vec();
+        bytes[ANVRAM.0 as usize] = 0;
+        let error = plan_bundle_repair_pending(bytes).unwrap_err().to_string();
+        assert!(
+            error.contains("current NVRAM bank cannot be read"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn bundle_repair_pending_writes_only_the_bank_sectors_that_changed() {
+        let image = image_with_record(Some(boot_selection::BUNDLE_REPAIR_ATTEMPTED))
+            .with_proxy(1, &nvram::empty_bank())
+            .unwrap();
+        let before = image.bytes().to_vec();
+        let plan = plan_bundle_repair_pending(before.clone()).unwrap();
+        let first = ANVRAM.0 as usize + BANK_SIZE;
+        assert_eq!(plan.sectors, vec![first]);
+        assert!(plan.sectors.iter().all(|&offset| {
+            (ANVRAM.0 as usize..ANVRAM.0 as usize + 2 * BANK_SIZE).contains(&offset)
+                && offset % SECTOR_SIZE == 0
+        }));
+        for sector in (0..CAPACITY).step_by(SECTOR_SIZE) {
+            let end = sector + SECTOR_SIZE;
+            if sector == first {
+                assert_ne!(plan.image.bytes()[sector..end], before[sector..end]);
+            } else {
+                assert_eq!(plan.image.bytes()[sector..end], before[sector..end]);
+            }
+        }
+    }
 }
