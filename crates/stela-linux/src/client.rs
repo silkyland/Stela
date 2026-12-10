@@ -112,6 +112,17 @@ pub unsafe fn control(fd: c_int, request: u32, argument: *mut c_void) -> i64 {
     unsafe { stela_linux_ioctl(fd, request, argument) }
 }
 
+/// Decode a cross-task map result: Linux errno values are `-4095..=-1`, while
+/// every other bit pattern is the returned address, including high-canonical
+/// addresses whose sign bit is set.
+pub fn decode_map_result(result: i64) -> Result<u64, i64> {
+    if (-4095..0).contains(&result) {
+        Err(result)
+    } else {
+        Ok(result as u64)
+    }
+}
+
 /// Map `size` bytes of the file at `offset` into `address`, every page present.
 ///
 /// # Safety
@@ -144,4 +155,23 @@ pub unsafe fn unmap(mapping: Mapping) {
 pub unsafe fn fault(mapping: Mapping, address: u64, write: bool) -> bool {
     // SAFETY: the module's contract.
     unsafe { stela_linux_refault(mapping.0, address, write) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode_map_result;
+
+    #[test]
+    fn map_results_keep_high_canonical_addresses() {
+        let address = 0xffff_8010_0000_0000_u64;
+        assert_eq!(decode_map_result(address as i64), Ok(address));
+    }
+
+    #[test]
+    fn map_results_use_the_linux_errno_range() {
+        assert_eq!(decode_map_result(-12), Err(-12));
+        assert_eq!(decode_map_result(-4095), Err(-4095));
+        assert_eq!(decode_map_result(-4096), Ok((-4096_i64) as u64));
+        assert_eq!(decode_map_result(0x1000), Ok(0x1000));
+    }
 }

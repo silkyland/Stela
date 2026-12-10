@@ -1193,11 +1193,14 @@ pub(super) fn control(fd: c_int, request: u32, argument: *mut c_void) -> i64 {
 
 /// Maps `size` bytes of `fd` at `offset`.
 pub(super) fn map(fd: c_int, offset: u64, size: usize) -> Option<NonNull<u8>> {
-    let address = submit(Operation::Map { fd, offset, size });
-    if address < 0 {
-        LAST_MAP_ERROR.store(address, Ordering::Relaxed);
+    let result = submit(Operation::Map { fd, offset, size });
+    match client::decode_map_result(result) {
+        Ok(address) => NonNull::new(address as *mut u8),
+        Err(errno) => {
+            LAST_MAP_ERROR.store(errno, Ordering::Relaxed);
+            None
+        }
     }
-    NonNull::new(u64::try_from(address).ok()? as *mut u8)
 }
 
 /// The negative errno [`map`] last failed with and clears it, or zero.
