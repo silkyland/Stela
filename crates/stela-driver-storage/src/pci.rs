@@ -143,6 +143,9 @@ pub(super) fn measured_extended<C: ConfigSpace + ?Sized>(
         if entry.version != 1 && !(id == 1 && entry.version == 2) {
             return Err(invalid);
         }
+        if (entry.header >> 20) & 3 != 0 {
+            return Err(invalid);
+        }
         match id {
             // Conventional (non-Flit) endpoint AER through the four DWORD log.
             1 => {
