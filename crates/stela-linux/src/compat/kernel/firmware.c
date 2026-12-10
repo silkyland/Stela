@@ -22,7 +22,7 @@ struct snapshot {
 #ifdef STELA_LINUX_FIRMWARE_TEST
 #include <stela/test.h>
 static bool fail_snapshot_allocation;
-static size_t live_snapshots, allocated_bytes, released_bytes, allocation_calls;
+static size_t live_snapshots, allocated_bytes, allocation_calls;
 #endif
 
 static struct snapshot *allocate_snapshot(size_t bytes)
@@ -139,7 +139,6 @@ void release_firmware(const struct firmware *fw)
 #ifdef STELA_LINUX_FIRMWARE_TEST
 	assert(live_snapshots);
 	live_snapshots--;
-	released_bytes += snapshot->allocation_bytes;
 #endif
 	stela_linux_heap_free((void *)snapshot, snapshot->allocation_bytes,
 			      __alignof__(struct snapshot));

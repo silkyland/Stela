@@ -33,9 +33,12 @@ struct stela_linux_registry {
 static struct stela_linux_registry *active;
 static const struct stela_linux_registry_image *owned_image;
 static bool permanently_retired;
-#if defined(STELA_LINUX_REGISTRY_TEST) || defined(STELA_LINUX_REGISTRY_SOURCE_TEST)
+#ifdef STELA_LINUX_REGISTRY_TEST
 static bool fail_registry_allocation;
-static size_t registry_allocations, registry_releases;
+static size_t registry_allocations;
+#endif
+#if defined(STELA_LINUX_REGISTRY_TEST) || defined(STELA_LINUX_REGISTRY_SOURCE_TEST)
+static size_t registry_releases;
 #endif
 
 struct call_guard {
@@ -338,7 +341,7 @@ int stela_linux_registry_begin(const struct stela_linux_registry_image *im,
  args_at = size;
  if (!add_size(&size, PARSE_PASSES, length + 1)) return -EOVERFLOW;
  struct stela_linux_registry *r;
-#if defined(STELA_LINUX_REGISTRY_TEST) || defined(STELA_LINUX_REGISTRY_SOURCE_TEST)
+#ifdef STELA_LINUX_REGISTRY_TEST
  r = fail_registry_allocation ? NULL : stela_linux_heap_alloc(size, __alignof__(*r));
  if (r) registry_allocations++;
 #else
