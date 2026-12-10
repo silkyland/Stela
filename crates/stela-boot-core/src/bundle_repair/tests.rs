@@ -80,6 +80,75 @@ fn the_record_round_trips_through_nvram() {
 }
 
 #[test]
+fn a_pre_command_shell_death_requeues_only_an_attempt_and_only_within_the_bound() {
+    let mut vars = variables(Some(BUNDLE_REPAIR_ATTEMPTED));
+    for expected in 1..=BUNDLE_REPAIR_SHELL_RETRIES_MAX {
+        assert_eq!(
+            requeue_shell_death(&mut vars).unwrap(),
+            ShellRetry::Requeued(expected)
+        );
+        assert_eq!(Record::read(&vars), Record::Pending);
+        assert_eq!(
+            lookup(&vars, BUNDLE_REPAIR_RETRIES).map(strip_nul),
+            Some(expected.to_string().as_bytes())
+        );
+        // The loader records the next maintenance boot as attempted before
+        // it starts; only then may another empty shell death be requeued.
+        vars.set(Partition::System, BUNDLE_REPAIR, BUNDLE_REPAIR_ATTEMPTED)
+            .unwrap();
+    }
+    assert_eq!(
+        requeue_shell_death(&mut vars).unwrap(),
+        ShellRetry::Exhausted
+    );
+    assert_eq!(Record::read(&vars), Record::Attempted);
+    assert_eq!(
+        lookup(&vars, BUNDLE_REPAIR_RETRIES).map(strip_nul),
+        Some(BUNDLE_REPAIR_SHELL_RETRIES_MAX.to_string().as_bytes())
+    );
+
+    // A pending or absent record is not an empty completed attempt.
+    for record in [None, Some(BUNDLE_REPAIR_PENDING)] {
+        let mut vars = variables(record);
+        assert_eq!(
+            requeue_shell_death(&mut vars).unwrap(),
+            ShellRetry::NotAttempted
+        );
+    }
+
+    // A corrupt counter fails closed rather than risking a boot loop.
+    for bad in [&b""[..], b"x", b"999999999999999999999999"] {
+        let mut vars = variables(Some(BUNDLE_REPAIR_ATTEMPTED));
+        vars.set(Partition::System, BUNDLE_REPAIR_RETRIES, bad)
+            .unwrap();
+        assert_eq!(
+            requeue_shell_death(&mut vars).unwrap(),
+            ShellRetry::InvalidCount
+        );
+        assert_eq!(Record::read(&vars), Record::Attempted);
+    }
+}
+
+#[test]
+fn requests_and_success_clear_the_shell_retry_count() {
+    let mut vars = variables(None);
+    vars.set(Partition::System, BUNDLE_REPAIR_RETRIES, b"2")
+        .unwrap();
+    vars.set(Partition::Common, BUNDLE_REPAIR_RETRIES, b"2")
+        .unwrap();
+    assert!(Change::Request.apply(&mut vars).unwrap());
+    assert_eq!(Record::read(&vars), Record::Pending);
+    assert_eq!(lookup(&vars, BUNDLE_REPAIR_RETRIES), None);
+
+    let mut vars = variables(Some(BUNDLE_REPAIR_ATTEMPTED));
+    vars.set(Partition::System, BUNDLE_REPAIR_RETRIES, b"2")
+        .unwrap();
+    assert!(Change::Forget.apply(&mut vars).unwrap());
+    assert_eq!(Record::read(&vars), Record::None);
+    assert_eq!(lookup(&vars, BUNDLE_REPAIR_RETRIES), None);
+}
+
+#[test]
 fn the_steps_create_the_directories_the_manual_remedy_does() {
     let steps = steps();
     let commands: Vec<&str> = steps.iter().map(|step| step.command.as_str()).collect();
@@ -198,6 +267,23 @@ fn pump(
 }
 
 #[test]
+fn the_driver_owns_console_input_until_it_fails() {
+    let mut now = 1_000;
+    let mut driver = Driver::new(steps(), now);
+    assert!(driver.owns_console_input());
+    start(&mut driver, &mut now);
+    assert!(driver.owns_console_input());
+    let mut console = Console::new();
+    pump(&mut driver, &mut console, &mut now, &|_| Some(0));
+    // Host input is still not useful after the restart command: the guest
+    // is leaving single-user mode, and a stray byte must not interrupt it.
+    assert!(driver.owns_console_input());
+    driver.tick(now + RESTART_SECONDS * 1000);
+    assert!(driver.failed());
+    assert!(!driver.owns_console_input());
+}
+
+#[test]
 fn the_driver_types_each_step_after_the_last_succeeded_then_restarts() {
     let mut now = 1_000;
     let mut driver = Driver::new(steps(), now);
@@ -302,6 +388,90 @@ fn no_banner_and_a_silent_step_time_out() {
             .take_events()
             .contains(&Event::Failed(Failure::Timeout { index: 1 }))
     );
+}
+
+#[test]
+fn boot_tasks_before_the_banner_are_the_normal_way_into_single_user_mode() {
+    // The 2026-12-10 repair boot's own log: `(exclaves-boot) Doing boot task`
+    // at 45.157, `Entering single-user mode` right after, the shell banner at
+    // 48.530. Failing here would refuse every healthy repair boot.
+    let now = 1_000;
+    let mut driver = Driver::new(steps(), now);
+    driver.line(
+        "com.apple.xpc.launchd (exclaves-boot) <Notice>: Doing boot task",
+        now + 1,
+    );
+    driver.line(
+        "com.apple.xpc.launchd (boot) <Notice>: Entering single-user mode.",
+        now + 2,
+    );
+    assert!(!driver.failed());
+    driver.line(BANNER, now + 3);
+    assert_eq!(driver.take_events(), [Event::Shell]);
+    assert!(!driver.failed());
+}
+
+#[test]
+fn a_signaled_shell_or_boot_task_fails_fast_before_the_timeout() {
+    for line in [
+        "com.apple.xpc.launchd <Notice>: Single-user shell was signaled: Interrupt: 2",
+        "com.apple.xpc.launchd (fsck) <Notice>: Doing boot task",
+        "com.apple.xpc.launchd (mount-phase-1) <Notice>: Doing boot task",
+    ] {
+        let now = 1_000;
+        let mut driver = Driver::new(steps(), now);
+        driver.line(BANNER, now);
+        assert_eq!(driver.take_events(), [Event::Shell]);
+        driver.line(line, now + 45);
+        assert!(driver.failed());
+        assert_eq!(
+            driver.take_events(),
+            [Event::Failed(Failure::ShellDied {
+                command_started: false
+            })]
+        );
+        assert!(driver.shell_death_before_first_step());
+        assert_eq!(driver.next_byte(), None);
+        // The settle must not type step 1 into a console whose shell is gone.
+        driver.tick(now + SETTLE_SECONDS * 1000 + 1);
+        assert_eq!(driver.next_byte(), None);
+        assert!(driver.take_events().is_empty());
+    }
+}
+
+#[test]
+fn a_shell_death_after_a_command_started_is_not_retryable() {
+    let mut now = 0;
+    let mut driver = Driver::new(steps(), now);
+    start(&mut driver, &mut now);
+    driver.line(
+        "com.apple.xpc.launchd <Notice>: Single-user shell was signaled: Interrupt: 2",
+        now,
+    );
+    assert!(driver.failed());
+    assert_eq!(
+        driver.take_events().last(),
+        Some(&Event::Failed(Failure::ShellDied {
+            command_started: true
+        }))
+    );
+    assert!(!driver.shell_death_before_first_step());
+}
+
+#[test]
+fn boot_tasks_after_the_restart_command_and_bookkeeping_lines_do_not_fail() {
+    let mut now = 0;
+    let mut driver = rebooting(&mut now);
+    driver.line(
+        "com.apple.xpc.launchd (fsck) <Notice>: Doing boot task",
+        now + 1,
+    );
+    driver.line(
+        "com.apple.xpc.launchd (mount-phase-1) <Notice>: Skipping boot-task",
+        now + 2,
+    );
+    assert!(!driver.failed());
+    assert!(driver.take_events().is_empty());
 }
 
 #[test]

@@ -16,6 +16,9 @@ static RECORD: AtomicU8 = AtomicU8::new(0);
 /// The machine state is open, so the stop can write NVRAM.
 static PERSISTENT: AtomicBool = AtomicBool::new(false);
 static CHANGE: AtomicU8 = AtomicU8::new(0);
+/// A repair shell died before step 1: an empty attempt eligible for one
+/// bounded requeue when the stop can write NVRAM.
+static SHELL_DEATH_RETRY: AtomicBool = AtomicBool::new(false);
 
 const BOOTS: [Boot; 3] = [Boot::Normal, Boot::SingleUser, Boot::Repair];
 const RECORDS: [Record; 4] = [
@@ -76,23 +79,58 @@ pub(super) fn decide(report: Report) -> Decision {
     decision
 }
 
-/// Whether the stop has a change to store.
-pub(super) fn change_pending() -> bool {
-    CHANGE.load(Ordering::Relaxed) != 0
+/// Remember that the repair shell died before step 1. The failure itself is
+/// already proved by the driver; the stop decides from NVRAM whether any
+/// bounded requeue remains.
+pub(super) fn retry_dead_shell() {
+    SHELL_DEATH_RETRY.store(true, Ordering::Relaxed);
 }
 
-/// Apply the kept change to `image`'s boot bank at the stop, the guest no
-/// longer running: the sectors to store, or none when nothing changes.
+/// Whether the stop has a record change or retry decision to store.
+pub(super) fn change_pending() -> bool {
+    CHANGE.load(Ordering::Relaxed) != 0 || SHELL_DEATH_RETRY.load(Ordering::Relaxed)
+}
+
+/// Apply the kept change and any shell-death retry decision to `image`'s
+/// boot bank at the stop, the guest no longer running: the sectors to store,
+/// or none when nothing changes.
 pub(super) fn at_stop(image: &mut Image) -> Vec<(usize, Vec<u8>)> {
     let change = match CHANGE.swap(0, Ordering::Relaxed) {
-        1 => Change::Request,
-        2 => Change::Forget,
-        _ => return Vec::new(),
+        1 => Some(Change::Request),
+        2 => Some(Change::Forget),
+        _ => None,
     };
+    let retry = SHELL_DEATH_RETRY.swap(false, Ordering::Relaxed);
+    if change.is_none() && !retry {
+        return Vec::new();
+    }
+    let action = change.map_or_else(
+        || alloc::string::String::from("shell-death retry"),
+        |change| alloc::format!("{change:?}"),
+    );
     let result = (|| -> Result<Vec<(usize, Vec<u8>)>, alloc::string::String> {
         let (_, proxy) = image.boot_bank().map_err(|e| alloc::format!("{e:?}"))?;
         let mut variables = Variables::parse(&proxy).map_err(|e| alloc::format!("{e:?}"))?;
-        if !change.apply(&mut variables)? {
+        let mut changed = false;
+        if let Some(change) = change {
+            changed |= change.apply(&mut variables)?;
+        }
+        if retry {
+            match bundle_repair::requeue_shell_death(&mut variables)? {
+                bundle_repair::ShellRetry::Requeued(count) => {
+                    changed = true;
+                    output::arguments(format_args!(
+                        "BUNDLE REPAIR NVRAM shell-death retry {count} requested\n"
+                    ));
+                }
+                outcome => {
+                    output::arguments(format_args!(
+                        "BUNDLE REPAIR NVRAM shell-death retry not requeued: {outcome:?}\n"
+                    ));
+                }
+            }
+        }
+        if !changed {
             return Ok(Vec::new());
         }
         let bank = variables.encode().map_err(|e| alloc::format!("{e:?}"))?;
@@ -108,13 +146,13 @@ pub(super) fn at_stop(image: &mut Image) -> Vec<(usize, Vec<u8>)> {
     match result {
         Ok(sectors) => {
             if !sectors.is_empty() {
-                output::arguments(format_args!("BUNDLE REPAIR NVRAM {change:?} stored\n"));
+                output::arguments(format_args!("BUNDLE REPAIR NVRAM {action} stored\n"));
             }
             sectors
         }
         Err(error) => {
             output::arguments(format_args!(
-                "BUNDLE REPAIR NVRAM {change:?} not stored: {error}\n"
+                "BUNDLE REPAIR NVRAM {action} not stored: {error}\n"
             ));
             Vec::new()
         }

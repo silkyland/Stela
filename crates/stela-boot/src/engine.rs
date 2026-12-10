@@ -536,7 +536,31 @@ pub(crate) fn feed_console_input() {
         put = put.wrapping_add(1);
         input.put.store(put, Ordering::Release);
         input.last.store(now, Ordering::Relaxed);
+        let millis = now / (host::COUNTER_HZ / 1000);
+        output::arguments(format_args!(
+            "HOST SERIAL INPUT t={millis}ms byte=0x{byte:02x} ascii='{}'\n",
+            stela_boot_core::console_input::byte_text(byte)
+        ));
     }
+}
+
+/// Take one byte of the host's console input, if one is waiting.
+fn take_console_input() -> Option<u8> {
+    let input = &CONSOLE_INPUT;
+    let taken = input.taken.load(Ordering::Relaxed);
+    if taken == input.put.load(Ordering::Acquire) {
+        return None;
+    }
+    let byte = input.bytes[taken % CONSOLE_INPUT_BYTES].load(Ordering::Relaxed);
+    input.taken.store(taken.wrapping_add(1), Ordering::Release);
+    Some(byte)
+}
+
+/// Drop every waiting host-input byte. The repair's console belongs to its
+/// driver: bytes already typed before the shell came up, UART noise and in
+/// particular Ctrl-C must not reach the single-user shell.
+fn drop_console_input() {
+    while take_console_input().is_some() {}
 }
 
 /// The guest's console UART, shown line by line as `GUEST| ...`. In the
@@ -586,6 +610,7 @@ impl GuestConsole {
         };
         let events = driver.take_events();
         let restart = driver.failed();
+        let retry_dead_shell = restart && driver.shell_death_before_first_step();
         for event in &events {
             output::arguments(format_args!(
                 "{}\n",
@@ -593,6 +618,9 @@ impl GuestConsole {
             ));
         }
         if restart {
+            if retry_dead_shell {
+                bundle_repair::retry_dead_shell();
+            }
             self.repair = ConsoleRepair::Off;
             output::arguments(format_args!(
                 "BUNDLE REPAIR restarting the PC; the next boot tries the kext once\n"
@@ -607,19 +635,19 @@ impl ConsoleSink for GuestConsole {
         if let Some(driver) = self.repair() {
             driver.tick(Self::millis());
             let byte = driver.next_byte();
+            let owns_input = driver.owns_console_input();
             self.report_repair();
+            if owns_input {
+                drop_console_input();
+            }
             if byte.is_some() {
                 return byte;
             }
+            if owns_input {
+                return None;
+            }
         }
-        let input = &CONSOLE_INPUT;
-        let taken = input.taken.load(Ordering::Relaxed);
-        if taken == input.put.load(Ordering::Acquire) {
-            return None;
-        }
-        let byte = input.bytes[taken % CONSOLE_INPUT_BYTES].load(Ordering::Relaxed);
-        input.taken.store(taken.wrapping_add(1), Ordering::Release);
-        Some(byte)
+        take_console_input()
     }
 
     fn transmit(&mut self, byte: u8) -> Result<(), ConsoleBusy> {

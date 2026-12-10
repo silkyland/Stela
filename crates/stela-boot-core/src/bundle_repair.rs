@@ -41,7 +41,8 @@ use alloc::{
     vec::Vec,
 };
 use stela_loader::boot_selection::{
-    BUNDLE_REPAIR, BUNDLE_REPAIR_ATTEMPTED, BUNDLE_REPAIR_PENDING, lookup,
+    BUNDLE_REPAIR, BUNDLE_REPAIR_ATTEMPTED, BUNDLE_REPAIR_PENDING, BUNDLE_REPAIR_RETRIES,
+    BUNDLE_REPAIR_SHELL_RETRIES_MAX, lookup,
 };
 use stela_soc_data::nor::nvram::{Partition, Variables};
 
@@ -109,22 +110,33 @@ pub enum Change {
     Forget,
 }
 
+fn remove_retry_count(variables: &mut Variables) -> bool {
+    let mut changed = false;
+    for partition in [Partition::System, Partition::Common] {
+        changed |= variables.remove(partition, BUNDLE_REPAIR_RETRIES).is_some();
+    }
+    changed
+}
+
 impl Change {
     /// Apply to `variables`; whether they changed, when the bank must be
-    /// saved.
+    /// saved. A fresh request and a successful installation both end any
+    /// earlier shell-death retry count.
     pub fn apply(self, variables: &mut Variables) -> Result<bool, String> {
         match self {
             Self::Request => {
+                let mut changed = remove_retry_count(variables);
                 if Record::read(variables) == Record::Pending {
-                    return Ok(false);
+                    return Ok(changed);
                 }
                 variables
                     .set(Partition::System, BUNDLE_REPAIR, BUNDLE_REPAIR_PENDING)
                     .map_err(|error| format!("{error:?}"))?;
-                Ok(true)
+                changed = true;
+                Ok(changed)
             }
             Self::Forget => {
-                let mut changed = false;
+                let mut changed = remove_retry_count(variables);
                 for partition in [Partition::System, Partition::Common] {
                     changed |= variables.remove(partition, BUNDLE_REPAIR).is_some();
                 }
@@ -132,6 +144,69 @@ impl Change {
             }
         }
     }
+}
+
+/// What a pre-command shell death's requeue attempt did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShellRetry {
+    /// The record is `pending` again; the value is the requeue count stored.
+    Requeued(u32),
+    /// The bounded requeue count is already spent: leave `attempted`.
+    Exhausted,
+    /// The loader never recorded this boot as attempted, so there is no
+    /// empty attempt to requeue.
+    NotAttempted,
+    /// A corrupt count fails closed: leave `attempted` rather than risking
+    /// an unbounded maintenance-boot loop.
+    InvalidCount,
+}
+
+fn strip_nul(value: &[u8]) -> &[u8] {
+    value.strip_suffix(b"\0").unwrap_or(value)
+}
+
+fn retry_count(variables: &Variables) -> Result<u32, ShellRetry> {
+    let Some(value) = lookup(variables, BUNDLE_REPAIR_RETRIES) else {
+        return Ok(0);
+    };
+    let value = strip_nul(value);
+    let Ok(text) = core::str::from_utf8(value) else {
+        return Err(ShellRetry::InvalidCount);
+    };
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(ShellRetry::InvalidCount);
+    }
+    text.parse::<u32>().map_err(|_| ShellRetry::InvalidCount)
+}
+
+/// Requeue one repair attempt whose shell is proved dead before step 1 was
+/// sent. The loader still writes `attempted` before every maintenance boot,
+/// so a power loss after any real command or while the stop is writing does
+/// not loop. Only this empty, evidence-backed failure may return to
+/// `pending`, and only [`BUNDLE_REPAIR_SHELL_RETRIES_MAX`] times.
+pub fn requeue_shell_death(variables: &mut Variables) -> Result<ShellRetry, String> {
+    if Record::read(variables) != Record::Attempted {
+        return Ok(ShellRetry::NotAttempted);
+    }
+    let count = match retry_count(variables) {
+        Ok(count) => count,
+        Err(outcome) => return Ok(outcome),
+    };
+    if count >= BUNDLE_REPAIR_SHELL_RETRIES_MAX {
+        return Ok(ShellRetry::Exhausted);
+    }
+    let next = count + 1;
+    variables
+        .set(Partition::System, BUNDLE_REPAIR, BUNDLE_REPAIR_PENDING)
+        .map_err(|error| format!("{error:?}"))?;
+    variables
+        .set(
+            Partition::System,
+            BUNDLE_REPAIR_RETRIES,
+            next.to_string().as_bytes(),
+        )
+        .map_err(|error| format!("{error:?}"))?;
+    Ok(ShellRetry::Requeued(next))
 }
 
 /// What the engine does with a report.
@@ -243,11 +318,36 @@ pub const RESTART_SECONDS: u64 = 120;
 /// restart path logs each stage, and a stalled one prints nothing more.
 pub const QUIET_SECONDS: u64 = 30;
 
+const SHELL_SIGNALED: &str = "Single-user shell was signaled";
+const LAUNCHD: &str = "com.apple.xpc.launchd";
+const BOOT_TASK: &str = "Doing boot task";
+
+/// Whether a console line is launchd's explicit report that its single-user
+/// shell died.
+fn shell_signaled(text: &str) -> bool {
+    text.contains(SHELL_SIGNALED)
+}
+
+/// Whether a console line is launchd running an ordinary boot task. Once the
+/// single-user shell is up launchd holds its boot tasks, so one of these
+/// lines means it has left single-user mode and the shell is gone. Before
+/// the banner they are normal: a healthy single-user boot runs tasks such as
+/// `exclaves-boot` on its way into single-user mode. A `Skipping boot-task`
+/// line is only bookkeeping and does not match [`BOOT_TASK`].
+fn boot_task(text: &str) -> bool {
+    text.contains(LAUNCHD) && text.contains(BOOT_TASK)
+}
+
 /// Why the repair failed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Failure {
     /// No single-user banner in time.
     NoShell,
+    /// launchd reported the shell's signal or left single-user mode for its
+    /// ordinary boot tasks while the driver still needed the shell.
+    /// `command_started` distinguishes noise before the first typed command
+    /// from an interruption whose command may already have run.
+    ShellDied { command_started: bool },
     /// Step `index` printed no exit status in time.
     Timeout { index: usize },
     /// Step `index` exited with `status`.
@@ -260,6 +360,12 @@ impl core::fmt::Display for Failure {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::NoShell => write!(f, "no single-user shell within {BANNER_SECONDS} s"),
+            Self::ShellDied {
+                command_started: false,
+            } => write!(f, "single-user shell ended before step 1"),
+            Self::ShellDied {
+                command_started: true,
+            } => write!(f, "single-user shell ended while a step was running"),
             Self::Timeout { index } => {
                 write!(f, "step {} printed no exit status in time", index + 1)
             }
@@ -326,6 +432,7 @@ pub struct Driver {
     input: Vec<u8>,
     sent: usize,
     events: Vec<Event>,
+    failure: Option<Failure>,
 }
 
 const MILLIS: u64 = 1000;
@@ -340,6 +447,7 @@ impl Driver {
             input: Vec::new(),
             sent: 0,
             events: Vec::new(),
+            failure: None,
         }
     }
 
@@ -362,12 +470,21 @@ impl Driver {
     }
 
     fn fail(&mut self, failure: Failure) {
-        self.events.push(Event::Failed(failure));
+        self.events.push(Event::Failed(failure.clone()));
+        self.failure = Some(failure);
         self.state = State::Failed;
     }
 
     /// A complete line the guest's console printed.
     pub fn line(&mut self, text: &str, now: u64) {
+        let shell_up = matches!(self.state, State::Settle { .. } | State::Step { .. });
+        let waiting_on_shell = shell_up || matches!(self.state, State::Banner { .. });
+        let ended = shell_signaled(text) || (shell_up && boot_task(text));
+        if waiting_on_shell && ended {
+            let command_started = matches!(self.state, State::Step { .. });
+            self.fail(Failure::ShellDied { command_started });
+            return;
+        }
         match self.state {
             State::Banner { .. } if text.contains(BANNER) => {
                 self.events.push(Event::Shell);
@@ -467,6 +584,27 @@ impl Driver {
     /// restarts the PC itself.
     pub fn failed(&self) -> bool {
         self.state == State::Failed
+    }
+
+    /// Whether the proved shell death happened before step 1 was sent. Only
+    /// that failure can repeat nothing the guest may already have done.
+    pub fn shell_death_before_first_step(&self) -> bool {
+        matches!(
+            &self.failure,
+            Some(Failure::ShellDied {
+                command_started: false
+            })
+        )
+    }
+
+    /// Whether this maintenance boot's console input belongs to the driver.
+    /// Until the repair fails, host input is stale input or noise as far as
+    /// the single-user shell is concerned; in particular a Ctrl-C there is
+    /// not an operator's answer to a command the driver has not finished
+    /// typing. Once the driver fails the engine ends the boot, so forwarding
+    /// host input again cannot affect the repair.
+    pub fn owns_console_input(&self) -> bool {
+        self.state != State::Failed
     }
 }
 
