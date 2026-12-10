@@ -2248,6 +2248,47 @@ fn stela_update_replaces_the_loader_and_keeps_the_newest_pack() {
 }
 
 #[test]
+fn same_generation_update_preserves_the_boot_and_install_trees() {
+    // The 2026-12-10 regression question: an `update stela` to a new
+    // stela.efi of the SAME bundle generation (revision unchanged, so no
+    // bundle is prepared again) must leave every boot bundle and install
+    // medium byte as it was.
+    let mut f = fixture(64 * GIB, false);
+    add_stela(&mut f);
+    setup(&environment(&f.host), command(&f, &stela_volume(&f))).unwrap();
+    let volume = stela_volume(&f);
+    let before = snapshot(&volume);
+    let under = |tree: &str| {
+        before
+            .keys()
+            .filter(|path| path.to_string_lossy().contains(tree))
+            .count()
+    };
+    assert!(under("stela/boot") > 0, "the setup writes boot bundles");
+    assert!(
+        under("stela/install") > 0,
+        "the setup writes the install medium"
+    );
+    let new = f._dir.path().join("new.efi");
+    fs::write(&new, efi_image(b"stela-2")).unwrap();
+    let mut update = command(&f, &f.esp);
+    update.action = Action::UpdateStela;
+    update.ipsw = None;
+    update.model = None;
+    update.efi = Some(new);
+    update.dispatch(&environment(&f.host)).unwrap();
+    let after = snapshot(&volume);
+    for (path, bytes) in &before {
+        assert_eq!(
+            after.get(path),
+            Some(bytes),
+            "the update changed or lost {}",
+            path.display()
+        );
+    }
+}
+
+#[test]
 fn schema_update_rebuilds_bundles() {
     let mut f = fixture(64 * GIB, false);
     add_stela(&mut f);
